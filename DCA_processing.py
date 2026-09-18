@@ -16,6 +16,8 @@ import tkinter as tk
 from tkinter import filedialog, messagebox
 from tkinter import ttk
 import os
+import threading
+import queue as _queue
 import numpy as np
 from matplotlib.backends.backend_tkagg import FigureCanvasTkAgg
 from matplotlib.figure import Figure
@@ -55,6 +57,144 @@ def resource_path(relative_path):
     if hasattr(sys, '_MEIPASS'):
         return os.path.join(sys._MEIPASS, relative_path)
     return os.path.join(os.path.dirname(os.path.abspath(__file__)), relative_path)
+
+# --- Responsiveness helpers: background work + progress dialog ---
+#
+# Tkinter (and the matplotlib TkAgg backend) is not thread-safe: only the
+# main thread may touch widgets, figures, or canvases. `run_in_background`
+# runs a pure computation (no Tk/matplotlib calls) on a worker thread and
+# polls for its result via `root.after(...)`, so the Tk mainloop keeps
+# pumping (window stays responsive, repaints, can be moved) while heavy
+# work such as LVDS decoding happens off the main thread. Operations whose
+# per-step work itself touches Tk/matplotlib (like video export, which
+# redraws the figure every frame) instead use a chunked `root.after`
+# loop -- see `export_to_video` -- which yields to the event loop between
+# steps without ever calling Tk from a background thread.
+
+class ProgressDialog:
+    """Small modal-ish Toplevel with a progress bar and status message."""
+
+    def __init__(self, parent, title="Please wait...", message="Processing...",
+                 determinate=False, maximum=100, cancelable=False, on_cancel=None):
+        self._on_cancel = on_cancel
+        self._cancel_requested = False
+
+        self.top = tk.Toplevel(parent)
+        self.top.title(title)
+        self.top.resizable(False, False)
+        try:
+            self.top.transient(parent)
+        except Exception:
+            pass
+        self.top.protocol("WM_DELETE_WINDOW", self._on_close)
+
+        frm = ttk.Frame(self.top, padding=16)
+        frm.pack(fill="both", expand=True)
+
+        self.msg_var = tk.StringVar(value=message)
+        ttk.Label(frm, textvariable=self.msg_var, wraplength=340, justify="left").pack(anchor="w", pady=(0, 10))
+
+        mode = "determinate" if determinate else "indeterminate"
+        self.pbar = ttk.Progressbar(frm, orient="horizontal", length=340, mode=mode, maximum=max(1, maximum))
+        self.pbar.pack(fill="x")
+        if not determinate:
+            self.pbar.start(15)
+
+        if cancelable:
+            ttk.Button(frm, text="Cancel", command=self._on_cancel_click).pack(pady=(12, 0))
+
+        try:
+            self.top.update_idletasks()
+            px, py = parent.winfo_rootx(), parent.winfo_rooty()
+            pw, ph = parent.winfo_width(), parent.winfo_height()
+            w, h = self.top.winfo_width(), self.top.winfo_height()
+            self.top.geometry(f"+{max(0, px + (pw - w) // 2)}+{max(0, py + (ph - h) // 2)}")
+        except Exception:
+            pass
+        try:
+            self.top.grab_set()
+        except Exception:
+            pass
+
+    def _on_cancel_click(self):
+        self._cancel_requested = True
+        if self._on_cancel:
+            try:
+                self._on_cancel()
+            except Exception:
+                pass
+
+    def _on_close(self):
+        # Cancelable dialogs: treat the window-close button as Cancel.
+        # Non-cancelable dialogs (e.g. decode/load): ignore, stay modal until done.
+        if self._on_cancel is not None:
+            self._on_cancel_click()
+
+    @property
+    def cancel_requested(self):
+        return self._cancel_requested
+
+    def set_message(self, text):
+        try:
+            self.msg_var.set(text)
+        except Exception:
+            pass
+
+    def set_progress(self, value, maximum=None):
+        try:
+            if maximum is not None:
+                self.pbar.configure(maximum=max(1, maximum))
+            self.pbar.configure(value=value)
+        except Exception:
+            pass
+
+    def close(self):
+        try:
+            self.top.grab_release()
+        except Exception:
+            pass
+        try:
+            self.top.destroy()
+        except Exception:
+            pass
+
+
+def run_in_background(work_fn, on_success=None, on_error=None, title="Please wait...", message="Processing...", parent=None):
+    """
+    Runs `work_fn()` on a worker thread and shows an indeterminate progress
+    dialog while it runs. `work_fn` must be pure computation (numpy/file I/O
+    only) -- it must NOT touch any Tk widget, matplotlib Figure/Axes, or
+    canvas. Once it returns (or raises), `on_success(result)` / `on_error(exc)`
+    are invoked back on the main thread (safe to update the GUI there).
+    """
+    parent = parent or root
+    dlg = ProgressDialog(parent, title=title, message=message, determinate=False, cancelable=False)
+    result_queue = _queue.Queue()
+
+    def worker():
+        try:
+            result_queue.put(("ok", work_fn()))
+        except Exception as exc:
+            result_queue.put(("err", exc))
+
+    def poll():
+        try:
+            kind, payload = result_queue.get_nowait()
+        except _queue.Empty:
+            root.after(60, poll)
+            return
+        dlg.close()
+        if kind == "ok":
+            if on_success:
+                on_success(payload)
+        else:
+            if on_error:
+                on_error(payload)
+            else:
+                messagebox.showerror("Error", str(payload))
+
+    threading.Thread(target=worker, daemon=True).start()
+    root.after(60, poll)
 
 # --- GLOBAL AOA STATE ---
 aoa_mimo_mode_var = None
@@ -146,7 +286,7 @@ def export_to_video(fig, update_func, title="Export"):
     if global_frames_total <= 0:
         messagebox.showwarning("Export", "No data to export.")
         return
-        
+
     try:
         from matplotlib.animation import FFMpegWriter
         if not FFMpegWriter.isAvailable():
@@ -156,30 +296,75 @@ def export_to_video(fig, update_func, title="Export"):
         messagebox.showerror("Export", "matplotlib.animation or FFMpegWriter module is not available.")
         return
 
-    file_path = filedialog.asksaveasfilename(defaultextension=".mp4", 
+    file_path = filedialog.asksaveasfilename(defaultextension=".mp4",
                                              filetypes=[("MP4 files", "*.mp4")],
                                              title=f"Save {title} as Video")
     if not file_path:
         return
 
-    messagebox.showinfo("Export", "Starting video export. The application may be unresponsive for a moment.")
-    
     try:
-        # Try to determine FPS from parameters, otherwise 10
-        try:
-            ms = max(1, int(global_play_interval_ms))
-            fps = 1000.0 / float(ms)
-        except:
-            fps = 10
-            
+        ms = max(1, int(global_play_interval_ms))
+        fps = 1000.0 / float(ms)
+    except Exception:
+        fps = 10
+
+    total = global_frames_total
+
+    # NOTE: each frame calls update_func(i), which redraws the matplotlib
+    # figure/canvas -- that must stay on the main thread (Tk/matplotlib are
+    # not thread-safe). So instead of a background thread, this renders one
+    # frame per root.after() tick: the Tk mainloop gets to run between every
+    # frame, so the window stays responsive/repaints and Cancel works,
+    # without ever touching Tk/matplotlib off the main thread.
+    try:
         writer = FFMpegWriter(fps=fps)
-        with writer.saving(fig, file_path, dpi=100):
-            for i in range(global_frames_total):
-                update_func(i)
-                writer.grab_frame()
-        messagebox.showinfo("Export", f"Video saved to {file_path}")
+        writer_cm = writer.saving(fig, file_path, dpi=100)
+        writer_cm.__enter__()
     except Exception as e:
-        messagebox.showerror("Export", f"Video export failed: {e}")
+        messagebox.showerror("Export", f"Video export failed to start: {e}")
+        return
+
+    state = {"cancelled": False}
+    dlg = ProgressDialog(
+        root, title="Exporting video", message=f"Rendering frame 1/{total}...",
+        determinate=True, maximum=total, cancelable=True,
+        on_cancel=lambda: state.__setitem__("cancelled", True),
+    )
+
+    def _finish(exc_info=(None, None, None)):
+        try:
+            writer_cm.__exit__(*exc_info)
+        except Exception:
+            pass
+
+    def step(i=0):
+        if state["cancelled"]:
+            _finish()
+            dlg.close()
+            try:
+                os.remove(file_path)
+            except Exception:
+                pass
+            messagebox.showinfo("Export", "Video export cancelled.")
+            return
+        if i >= total:
+            _finish()
+            dlg.close()
+            messagebox.showinfo("Export", f"Video saved to {file_path}")
+            return
+        try:
+            update_func(i)
+            writer.grab_frame()
+        except Exception as e:
+            _finish((type(e), e, e.__traceback__))
+            dlg.close()
+            messagebox.showerror("Export", f"Video export failed: {e}")
+            return
+        dlg.set_message(f"Rendering frame {i + 1}/{total}...")
+        dlg.set_progress(i + 1)
+        root.after(1, lambda: step(i + 1))
+
+    step(0)
 
 def add_card_header_extras(parent_frame, card_name, info_text, fig, data_func, update_func=None):
     """
@@ -221,6 +406,10 @@ last_params = {}
 last_cube = None
 last_range_fft = None
 last_range_fft_meta = None
+
+# NEW: background cube-loading state (see preload_cube_async / ensure_cube_loaded)
+_cube_loading = False
+_cube_load_token = 0
 
 # NEW: Global frame sync/playback state (top bar)
 global_frames_total = 0
@@ -624,6 +813,12 @@ def _reset_cached_data():
     global view1d_fig, view1d_canvas # NEW 1D View
     global last_mov_map, last_mov_meta, mov_im, mov_cbar # NEW Movement Map
     global global_frames_total
+    global _cube_loading, _cube_load_token
+
+    # Invalidate any in-flight background cube load (its result would belong
+    # to the file we're about to replace) and clear the busy flag.
+    _cube_load_token += 1
+    _cube_loading = False
 
     global_frames_total = 0
     last_cube = None
@@ -778,38 +973,112 @@ def decode_log():
         except Exception:
             pass
 
+        # NEW: start decoding the raw capture in the background right away, so
+        # by the time the user opens a tab the cube is usually already there
+        # (and if not, they see a progress bar instead of a frozen window).
+        preload_cube_async()
+
     except Exception as e:
         messagebox.showerror("Error", str(e))
+
+def _gather_cube_load_inputs():
+    """Reads the widgets that affect LVDS decoding (chirp selection, lane swap).
+    Must be called on the main thread."""
+    try:
+        sel = global_chirp_sel_var.get() if isinstance(global_chirp_sel_var, tk.StringVar) else "All"
+    except Exception:
+        sel = "All"
+    chirp_sel = _selected_chirp_positions(last_params, sel)
+
+    l_swap = False
+    try:
+        if lane_swap_var is not None:
+            l_swap = bool(lane_swap_var.get())
+    except Exception:
+        pass
+    lane_order = [0, 2, 1, 3] if l_swap else None
+    return chirp_sel, lane_order
+
+def preload_cube_async():
+    """
+    Kicks off LVDS decoding of the current BIN file on a background thread
+    with a progress dialog, so the GUI stays responsive. No-op if a cube is
+    already loaded, a load is already running, or nothing has been decoded
+    yet (regular tab buttons fall back to ensure_cube_loaded()'s synchronous
+    path in that case).
+    """
+    global _cube_loading, _cube_load_token
+    if last_cube is not None or _cube_loading or not last_params:
+        return
+    bin_path = bin_var.get()
+    if not os.path.isfile(bin_path):
+        return
+
+    try:
+        dims = derive_capture_dimensions(last_params)
+    except Exception as e:
+        messagebox.showerror("Error", f"Data loading error: {e}")
+        return
+    chirp_sel, lane_order = _gather_cube_load_inputs()
+
+    # load_raw_cube mutates params/dims in place to record the decode
+    # combination it chose -- work on a private copy so the background
+    # thread never touches the shared last_params dict, and merge the
+    # derived keys back into last_params on the main thread once done.
+    params_copy = dict(last_params)
+
+    _cube_load_token += 1
+    my_token = _cube_load_token
+    _cube_loading = True
+
+    def work():
+        cube = load_raw_cube(bin_path, params_copy, dims, chirp_selection=chirp_sel, lane_order=lane_order)
+        return cube, params_copy
+
+    def on_success(result):
+        global last_cube, _cube_loading
+        if my_token != _cube_load_token:
+            return  # superseded by a newer decode; discard stale result
+        cube, updated_params = result
+        last_cube = cube
+        last_params.update(updated_params)
+        _cube_loading = False
+
+    def on_error(exc):
+        global _cube_loading
+        if my_token != _cube_load_token:
+            return
+        _cube_loading = False
+        messagebox.showerror("Error", f"Data loading error: {exc}")
+
+    run_in_background(
+        work, on_success=on_success, on_error=on_error,
+        title="Loading capture...",
+        message=f"Decoding {os.path.basename(bin_path)}\nThis can take a while for large captures.",
+        parent=root,
+    )
 
 def ensure_cube_loaded():
     global last_cube
     if not last_params:
         messagebox.showerror("Error", "Please decode the log file first.")
         return None
-    if last_cube is None:
-        try:
-            dims = derive_capture_dimensions(last_params)
-            # Build chirp selection from GUI
-            try:
-                sel = global_chirp_sel_var.get() if isinstance(global_chirp_sel_var, tk.StringVar) else "All"
-            except Exception:
-                sel = "All"
-            chirp_sel = _selected_chirp_positions(last_params, sel)
-
-            # Check for lane swap (1<->2)
-            l_swap = False
-            try:
-                if (lane_swap_var is not None):
-                    l_swap = bool(lane_swap_var.get())
-            except Exception:
-                pass
-            lane_order = [0, 2, 1, 3] if l_swap else None
-
-            cube = load_raw_cube(bin_var.get(), last_params, dims, chirp_selection=chirp_sel, lane_order=lane_order)
-            last_cube = cube
-        except Exception as e:
-            messagebox.showerror("Error", f"Data loading error: {e}")
-            return None
+    if last_cube is not None:
+        return last_cube
+    if _cube_loading:
+        messagebox.showinfo("Please wait", "The capture is still being decoded in the background. Please wait for it to finish and try again.")
+        return None
+    # Fallback: synchronous load. Normally preload_cube_async() (triggered
+    # right after decode_log()) already did this in the background; this
+    # path only runs if that was skipped for some reason.
+    try:
+        dims = derive_capture_dimensions(last_params)
+        chirp_sel, lane_order = _gather_cube_load_inputs()
+        cube = load_raw_cube(bin_var.get(), last_params, dims, chirp_selection=chirp_sel, lane_order=lane_order)
+        last_cube = cube
+    except Exception as e:
+        messagebox.showerror("Error", f"Data loading error: {e}")
+        return None
     return last_cube
 
 def init_range_fft_plot(parent):
@@ -1507,17 +1776,25 @@ def run_texas_aoa():
         except: pass
         angles = np.arange(-ang_limit, ang_limit + 1.0, 1.0)
 
+        # Invert TX phase: shared checkbox with the AoA / 2D AoA tabs
+        invert_phase = False
+        try:
+            if aoa_invert_phase_var is not None:
+                invert_phase = bool(aoa_invert_phase_var.get())
+        except Exception:
+            pass
+
         if view_type == "1D Spectrum":
             spec, meta = compute_aoa_spectrum(
                 range_cube, params_aoa, range_m=r_m, range_bin=sel_bin, remove_static=rm_static, mimo=use_mimo,
-                invert_tx_phase=False, mimo_mode=m_mode, rx_order_override=rx_override, method=method,
+                invert_tx_phase=invert_phase, mimo_mode=m_mode, rx_order_override=rx_override, method=method,
                 angles_deg=angles
             )
             meta['view_type'] = "1D Spectrum"
         elif view_type == "Range-Azimuth":
             spec, meta = compute_range_azimuth_map(
                 range_cube, params_aoa, remove_static=rm_static, mimo=use_mimo,
-                invert_tx_phase=False, mimo_mode=m_mode,
+                invert_tx_phase=invert_phase, mimo_mode=m_mode,
                 rx_order_override=rx_override, method=method,
                 angles_deg=angles
             )
@@ -1527,7 +1804,7 @@ def run_texas_aoa():
             angles_az = np.arange(-ang_limit, ang_limit + 2.0, 2.0)
             spec, meta = compute_azimuth_elevation_map(
                 range_cube, params_aoa, range_bin=sel_bin, remove_static=rm_static, mimo=use_mimo,
-                invert_tx_phase=False, rx_order_override=rx_override, method=method,
+                invert_tx_phase=invert_phase, rx_order_override=rx_override, method=method,
                 angles_az_deg=angles_az
             )
             meta['view_type'] = "Azimuth-Elevation"
@@ -2562,8 +2839,12 @@ def run_cfar_detection():
         # Print detections to console
         print(f"\n[CFAR Detection] Frame {frame_idx}: {len(peaks_physical)} targets detected")
         for i, peak in enumerate(peaks_physical):
-            print(f"  Target {i+1}: Range={peak.get('range_m', 'N/A'):.2f} m, "
-                  f"Velocity={peak.get('velocity_ms', 'N/A'):.2f} m/s, "
+            range_m = peak.get('range_m')
+            velocity_ms = peak.get('velocity_ms')
+            range_str = f"{range_m:.2f}" if range_m is not None else "N/A"
+            velocity_str = f"{velocity_ms:.2f}" if velocity_ms is not None else "N/A"
+            print(f"  Target {i+1}: Range={range_str} m, "
+                  f"Velocity={velocity_str} m/s, "
                   f"Magnitude={peak['magnitude']:.2f}")
 
     except Exception as e:
