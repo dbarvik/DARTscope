@@ -26,6 +26,11 @@ def cfar_2d_ca(
     """
     2D CA-CFAR (Cell-Averaging CFAR) detector for Range-Doppler map.
 
+    Vectorized via scipy.ndimage box-sum / footprint filters instead of a
+    per-pixel Python loop: for each cell the noise estimate is computed over
+    the same square annulus (window minus guard region) as the reference
+    nested-loop formulation, so results are numerically identical.
+
     Args:
         rd_map: 2D array (Doppler, Range) of magnitude values
         guard_cells: Number of guard cells around CUT (Cell Under Test)
@@ -36,36 +41,50 @@ def cfar_2d_ca(
     Returns:
         Boolean array of same shape as rd_map with detections marked as True
     """
-    detections = np.zeros_like(rd_map, dtype=bool)
+    rd_map = np.asarray(rd_map, dtype=np.float64)
     rows, cols = rd_map.shape
 
-    # Total window size
+    # Total window size (same definition as the reference loop version)
     window = guard_cells + training_cells
+    if rows <= 2 * window or cols <= 2 * window:
+        return np.zeros_like(rd_map, dtype=bool)
 
-    for r in range(window, rows - window):
-        for c in range(window, cols - window):
-            # Extract training region (annulus around guard cells)
-            training_region = []
-            for i in range(-window, window + 1):
-                for j in range(-window, window + 1):
-                    # Include only training cells (outside guard region)
-                    if abs(i) > guard_cells or abs(j) > guard_cells:
-                        training_region.append(rd_map[r + i, c + j])
+    win_size = 2 * window + 1
+    guard_size = 2 * guard_cells + 1
+    win_area = win_size * win_size
+    guard_area = guard_size * guard_size
+    train_count = win_area - guard_area
 
-            # Estimate noise level
-            if method == 'ordered':
-                # OS-CFAR: use median or percentile
-                noise_level = np.median(training_region)
-            else:
-                # CA-CFAR: use mean
-                noise_level = np.mean(training_region)
+    if method == 'ordered':
+        # OS-CFAR: median over the training annulus (guard region + CUT excluded).
+        # scipy's median_filter picks the upper rank for an even element count, while
+        # np.median (used by the reference implementation) averages the two middle
+        # ranks -- use rank_filter explicitly so both parities match np.median exactly.
+        footprint = np.ones((win_size, win_size), dtype=bool)
+        g0 = window - guard_cells
+        g1 = window + guard_cells + 1
+        footprint[g0:g1, g0:g1] = False
+        if train_count % 2 == 1:
+            noise_level = ndimage.rank_filter(rd_map, rank=train_count // 2, footprint=footprint, mode='nearest')
+        else:
+            lo = ndimage.rank_filter(rd_map, rank=train_count // 2 - 1, footprint=footprint, mode='nearest')
+            hi = ndimage.rank_filter(rd_map, rank=train_count // 2, footprint=footprint, mode='nearest')
+            noise_level = (lo.astype(np.float64) + hi.astype(np.float64)) / 2.0
+    else:
+        # CA-CFAR: mean over the training annulus, computed as a difference of two box sums
+        win_sum = ndimage.uniform_filter(rd_map, size=win_size, mode='nearest') * win_area
+        guard_sum = ndimage.uniform_filter(rd_map, size=guard_size, mode='nearest') * guard_area
+        noise_level = (win_sum - guard_sum) / train_count
 
-            # Adaptive threshold
-            threshold = noise_level * threshold_factor
+    threshold = noise_level * threshold_factor
+    detections = rd_map > threshold
 
-            # Detection decision
-            if rd_map[r, c] > threshold:
-                detections[r, c] = True
+    # Match the reference implementation: cells within `window` of any edge
+    # are never evaluated (their training annulus would run out of bounds).
+    detections[:window, :] = False
+    detections[rows - window:, :] = False
+    detections[:, :window] = False
+    detections[:, cols - window:] = False
 
     return detections
 
